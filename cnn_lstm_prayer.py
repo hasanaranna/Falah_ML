@@ -48,7 +48,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 from collections import defaultdict
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import (
     classification_report, confusion_matrix,
@@ -234,6 +234,28 @@ def print_inventory(records: list) -> None:
 def compile_single_sensor_data(records: list) -> pd.DataFrame:
     """
     Directly load and concatenate single-sensor files without synchronization.
+
+    A 'session_id' column is added to every row so that create_windows()
+    can group by individual file — not by (user_id, activity) — preventing
+    windows from crossing recording-session boundaries.
+
+    Per-session z-score normalisation
+    ----------------------------------
+    Prayer recordings use raw ADC counts (x ≈ 900, y ≈ 68, z ≈ 184).
+    WISDM recordings use m/s²            (x ≈ 0,   y ≈ 3,  z ≈ 6 ).
+
+    When a single StandardScaler is fitted on the combined training data,
+    these two distributions are almost perfectly separable by magnitude alone
+    — the model achieves 100 % accuracy by detecting the data source, not
+    the prayer activity.
+
+    The fix: normalise each session file to zero mean / unit variance BEFORE
+    concatenation.  This removes absolute scale from every file so the model
+    is forced to learn temporal motion patterns (the Qiyam → Ruku → Sujood
+    sequence) rather than sensor calibration differences.
+
+    The per-fold StandardScaler in training still runs afterwards; it is now
+    a minor fine-tuning step rather than the primary normaliser.
     """
     print("\n  Compiling accelerometer data...")
     all_frames = []
@@ -241,153 +263,42 @@ def compile_single_sensor_data(records: list) -> pd.DataFrame:
 
     for r in records:
         df = load_txt_file(r["path"])
-        
+
         # Skip files that are too short to form even one window
         if len(df) < CFG["window_size"]:
             n_skip += 1
             continue
-            
-        # Add metadata columns required for the sliding window function
-        df.insert(0, "activity", r["activity"])
-        df.insert(0, "user_id", r["user_id"])
-        
+
+        # ── Per-session z-score normalisation ─────────────────────────
+        # Applied independently to each file so that ADC-count prayer data
+        # and m/s² WISDM data occupy the same numeric range before mixing.
+        for col in ("x", "y", "z"):
+            mu    = df[col].mean()
+            sigma = df[col].std()
+            if sigma > 1e-8:                          # avoid division by zero
+                df[col] = ((df[col] - mu) / sigma).astype(np.float32)
+
+        # Unique identifier for this specific recording file.
+        # Format: {user_id}__{activity}__{session_datetime}
+        # The double underscore makes it unambiguous even if any field
+        # contains a single underscore.
+        session_id = f"{r['user_id']}__{r['activity']}__{r['session']}"
+
+        df.insert(0, "session_id", session_id)
+        df.insert(0, "activity",   r["activity"])
+        df.insert(0, "user_id",    r["user_id"])
+
         all_frames.append(df)
 
     if not all_frames:
         raise RuntimeError("No valid data files found or all files were too short.")
 
     unified = pd.concat(all_frames, ignore_index=True)
-    
+
     print(f"  Files processed: {len(all_frames)} | Skipped (too short): {n_skip}")
     print(f"  Unified shape  : {unified.shape[0]:,} rows × {unified.shape[1]} columns")
-    
+
     return unified
-
-# ══════════════════════════════════════════════════════════════════
-# SECTION 2 — 6-STEP SYNCHRONIZATION
-# ══════════════════════════════════════════════════════════════════
-# def synchronize_session(
-#     session_files: list,        # list of {sensor, path, ...}
-#     user_id: str,
-#     activity: str,
-#     session: str,
-# ) -> pd.DataFrame | None:
-#     """
-#     Apply the 6-step synchronization protocol to one recording session
-#     (one user, one activity, one datetime session, multiple sensors).
-
-#     Steps
-#     ─────
-#     1. Inspect first timestamp from each sensor.
-#     2. Order sensors chronologically by first timestamp.
-#     3. Identify the highest first timestamp (latest-starting sensor).
-#     4. Take the second record of that sensor as the alignment start.
-#     5. Trim and downsample all sensors to the common [start, end] window.
-#     6. Export as a unified row structure:
-#            user_id | activity | timestamp_ms | {sensor}_x | {sensor}_y | {sensor}_z | …
-
-#     Returns None if a sensor has fewer than 2 rows after trimming.
-#     """
-#     # Load each sensor file
-#     loaded: dict[str, pd.DataFrame] = {}
-#     for sf in session_files:
-#         df = load_txt_file(sf["path"])
-#         loaded[sf["sensor"]] = df
-
-#     if len(loaded) == 0:
-#         return None
-
-#     # ── Step 1 ────────────────────────────────────────────────────
-#     first_ts: dict[str, int] = {s: df["timestamp_ms"].iloc[0] for s, df in loaded.items()}
-
-#     # ── Step 2 ────────────────────────────────────────────────────
-#     ordered = sorted(first_ts.items(), key=lambda kv: kv[1])
-
-#     # ── Step 3 ────────────────────────────────────────────────────
-#     latest_sensor, latest_ts = ordered[-1]
-
-#     # ── Step 4 ────────────────────────────────────────────────────
-#     if len(loaded[latest_sensor]) < 2:
-#         return None
-#     start_ts = loaded[latest_sensor]["timestamp_ms"].iloc[1]
-
-#     # ── Step 5 ────────────────────────────────────────────────────
-#     end_ts = min(df["timestamp_ms"].iloc[-1] for df in loaded.values())
-
-#     trimmed: dict[str, pd.DataFrame] = {}
-#     for sensor, df in loaded.items():
-#         mask = (df["timestamp_ms"] >= start_ts) & (df["timestamp_ms"] <= end_ts)
-#         t = df.loc[mask].reset_index(drop=True)
-#         trimmed[sensor] = t
-
-#     if any(len(df) < 2 for df in trimmed.values()):
-#         return None
-
-#     # Downsample to the sensor with fewest rows (equal-interval selection)
-#     min_len = min(len(df) for df in trimmed.values())
-
-#     aligned: dict[str, pd.DataFrame] = {}
-#     for sensor, df in trimmed.items():
-#         if len(df) > min_len:
-#             idx = np.round(np.linspace(0, len(df) - 1, min_len)).astype(int)
-#             aligned[sensor] = df.iloc[idx].reset_index(drop=True)
-#         else:
-#             aligned[sensor] = df.iloc[:min_len].reset_index(drop=True)
-
-#     # ── Step 6 ────────────────────────────────────────────────────
-#     ref = aligned[latest_sensor][["timestamp_ms"]].copy()
-#     ref.insert(0, "activity",  activity)
-#     ref.insert(0, "user_id",   user_id)
-
-#     for sensor, df in sorted(aligned.items()):
-#         for axis in ("x", "y", "z"):
-#             ref[f"{sensor}_{axis}"] = df[axis].values
-
-#     return ref
-
-
-# def synchronize_all(records: list) -> pd.DataFrame:
-#     """
-#     Group files by (user_id, activity, session) and synchronize each group.
-#     Concatenates all synchronized sessions into one unified DataFrame.
-#     """
-#     divider = "─" * 60
-#     print(f"\n{divider}")
-#     print("  6-Step Synchronization  (per session)")
-#     print(divider)
-
-#     # Group: key = (user_id, activity, session)
-#     groups: dict[tuple, list] = defaultdict(list)
-#     for r in records:
-#         key = (r["user_id"], r["activity"], r["session"])
-#         groups[key].append(r)
-
-#     all_frames = []
-#     n_ok = n_skip = 0
-
-#     for (uid, act, sess), files in sorted(groups.items()):
-#         sensors_present = [f["sensor"] for f in files]
-#         df = synchronize_session(files, uid, act, sess)
-#         if df is None or len(df) == 0:
-#             print(f"  [SKIP] {uid}/{act}/{sess}  (too few rows after sync)")
-#             n_skip += 1
-#             continue
-#         all_frames.append(df)
-#         n_ok += 1
-#         print(f"  ✓  {uid:<10s} | {act:<14s} | {sess} | "
-#               f"sensors={sensors_present} | rows={len(df):,}")
-
-#     if not all_frames:
-#         raise RuntimeError(
-#             "No sessions survived synchronization. "
-#             "Check that your files have enough rows and overlapping time windows."
-#         )
-
-#     unified = pd.concat(all_frames, ignore_index=True)
-#     print(f"\n  Sessions synced: {n_ok}  |  Skipped: {n_skip}")
-#     print(f"  Unified shape  : {unified.shape[0]:,} rows × {unified.shape[1]} columns")
-#     print(f"  Columns        : {list(unified.columns)}")
-#     return unified
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -401,47 +312,57 @@ def create_windows(
     target_activity: str = "Praying",
 ) -> tuple:
     """
-    Slide a fixed-length window over the time series of each
-    (user_id, activity, session) group separately — no window
-    ever crosses a session boundary.
+    Slide a fixed-length window over the time series of each SESSION
+    (one recording file) separately.
 
-    Label = majority vote of activity labels inside the window
-    Binary = 1 if Praying else 0.
+    Why session_id, not (user_id, activity)?
+    -----------------------------------------
+    Grouping by (user_id, activity) concatenates ALL files for that
+    person+activity before windowing.  For a user with 464 prayer
+    recordings that means windows cross file boundaries — mixing data
+    from completely different sessions (different days, different states).
+
+    Grouping by session_id (one file = one group) prevents this and also
+    produces the 'groups' array required by StratifiedGroupKFold so that
+    every window from the same file stays on the same side of every
+    train/val split.
 
     Returns
     -------
-    X : (n_windows, window_size, n_features)  float32
-    y : (n_windows,)                          int32
+    X      : (n_windows, window_size, n_features)  float32
+    y      : (n_windows,)                          int32
+    groups : (n_windows,)                          object  ← session_id per window
     """
-    X_list, y_list = [], []
+    X_list, y_list, g_list = [], [], []
 
-    # Window per-session to avoid boundary contamination
-    for (uid, act), grp in df.groupby(["user_id", "activity"]):
+    for sess_id, grp in df.groupby("session_id", sort=False):
         data   = grp[feature_cols].values.astype(np.float32)
         labels = grp["activity"].values
-        n = len(data)
+        n      = len(data)
 
         if n < window_size:
             continue     # session too short for even one window
 
         for start in range(0, n - window_size + 1, step_size):
-            end     = start + window_size
-            win     = data[start:end]
+            end      = start + window_size
+            win      = data[start:end]
             majority = pd.Series(labels[start:end]).mode().iloc[0]
             X_list.append(win)
             y_list.append(1 if majority == target_activity else 0)
+            g_list.append(sess_id)   # all windows from this file share one group ID
 
     if not X_list:
         raise RuntimeError(
             f"No windows were created. Possible causes:\n"
             f"  • All sessions have fewer than {window_size} rows.\n"
-            f"  • At ~2.7 Hz you need >{window_size / 2.74:.0f}s of data per session.\n"
+            f"  • At ~2.5 Hz you need >{window_size / 2.5:.0f}s of data per session.\n"
             f"  • Use --demo to verify the pipeline on synthetic data."
         )
 
     return (
         np.array(X_list, dtype=np.float32),
         np.array(y_list,  dtype=np.int32),
+        np.array(g_list),                  # session IDs for StratifiedGroupKFold
     )
 
 
@@ -507,9 +428,21 @@ def build_cnn_lstm(input_shape: tuple, dropout_rate: float = 0.5) -> Sequential:
 # ══════════════════════════════════════════════════════════════════
 # SECTION 5 — STRATIFIED K-FOLD TRAINING
 # ══════════════════════════════════════════════════════════════════
-def train_kfold(X: np.ndarray, y: np.ndarray, cfg: dict) -> list:
+def train_kfold(X: np.ndarray, y: np.ndarray, groups: np.ndarray, cfg: dict) -> list:
     """
-    Stratified K-fold cross-validation.
+    Stratified GROUP k-fold cross-validation.
+
+    Why StratifiedGroupKFold, not StratifiedKFold?
+    -----------------------------------------------
+    With 95% window overlap, consecutive windows share 190/200 timesteps.
+    Plain StratifiedKFold shuffles windows independently, so window_k (train)
+    and window_k+1 (val) are near-identical — the model memorises the split
+    instead of learning, giving artificially perfect accuracy.
+
+    StratifiedGroupKFold uses 'groups' (= session_id per window) to guarantee
+    that ALL windows from the same recording file land on the same side of
+    every train/val split.  This is the standard Leave-One-Session-Out
+    evaluation protocol for HAR with overlapping windows.
 
     Per fold:
       1. Fit StandardScaler on training windows only (no leakage).
@@ -521,38 +454,42 @@ def train_kfold(X: np.ndarray, y: np.ndarray, cfg: dict) -> list:
     -------
     list[float]  per-fold accuracy scores
     """
-    skf = StratifiedKFold(
-        n_splits=cfg["n_folds"],
-        shuffle=True,
-        random_state=cfg["random_seed"],
-    )
+    sgkf = StratifiedGroupKFold(n_splits=cfg["n_folds"])
+
+    n_sessions = len(np.unique(groups))
+    print(f"  Total sessions (files) : {n_sessions}")
+    print(f"  Approx sessions / fold : ~{n_sessions // cfg['n_folds']}")
 
     fold_accs, fold_aucs = [], []
     all_true, all_pred, all_proba = [], [], []
 
-    for fold, (tr_idx, val_idx) in enumerate(skf.split(X, y), start=1):
+    for fold, (tr_idx, val_idx) in enumerate(sgkf.split(X, y, groups), start=1):
         bar = "═" * 60
+        # Show how many unique sessions are in each split
+        tr_sess  = len(np.unique(groups[tr_idx]))
+        val_sess = len(np.unique(groups[val_idx]))
         print(f"\n{bar}")
         print(f"  FOLD {fold}/{cfg['n_folds']}   "
-              f"(train={len(tr_idx):,}  val={len(val_idx):,})")
+              f"(train: {len(tr_idx):,} windows / {tr_sess} sessions  |  "
+              f"val: {len(val_idx):,} windows / {val_sess} sessions)")
         print(bar)
 
         X_tr,  X_val = X[tr_idx],  X[val_idx]
         y_tr,  y_val = y[tr_idx],  y[val_idx]
 
-        # ── Normalisation (per-fold, no data leakage) ─────────────
+        # ── Normalisation (per-fold, fit on train only — no leakage) ──
         n_tr, T, F = X_tr.shape
         n_val       = X_val.shape[0]
         scaler = StandardScaler()
         X_tr_sc  = scaler.fit_transform(X_tr.reshape(-1, F)).reshape(n_tr,  T, F)
         X_val_sc = scaler.transform(X_val.reshape(-1, F)).reshape(n_val, T, F)
 
-        # ── Build model ───────────────────────────────────────────
+        # ── Build model ───────────────────────────────────────────────
         model = build_cnn_lstm((T, F), dropout_rate=cfg["dropout_rate"])
         if fold == 1:
             model.summary()
 
-        # ── Early stopping ────────────────────────────────────────
+        # ── Early stopping ────────────────────────────────────────────
         early_stop = EarlyStopping(
             monitor="loss",
             patience=cfg["patience"],
@@ -560,7 +497,7 @@ def train_kfold(X: np.ndarray, y: np.ndarray, cfg: dict) -> list:
             verbose=1,
         )
 
-        # ── Train ─────────────────────────────────────────────────
+        # ── Train ─────────────────────────────────────────────────────
         model.fit(
             X_tr_sc, y_tr,
             batch_size=cfg["batch_size"],
@@ -569,7 +506,7 @@ def train_kfold(X: np.ndarray, y: np.ndarray, cfg: dict) -> list:
             verbose=1,
         )
 
-        # ── Evaluate ──────────────────────────────────────────────
+        # ── Evaluate ──────────────────────────────────────────────────
         proba  = model.predict(X_val_sc, verbose=0)   # (n, 2)
         y_pred = np.argmax(proba, axis=1)
         y_pos  = proba[:, 1]                          # P(Praying)
@@ -593,7 +530,7 @@ def train_kfold(X: np.ndarray, y: np.ndarray, cfg: dict) -> list:
             digits=4,
         ))
 
-    # ── Aggregate results ─────────────────────────────────────────
+    # ── Aggregate results ─────────────────────────────────────────────
     bar = "═" * 60
     print(f"\n{bar}")
     print("  CROSS-VALIDATION SUMMARY")
@@ -729,10 +666,6 @@ def main():
     print(f"\n[1/4] Scanning '{CFG['data_dir']}' …")
     records = load_all_sessions(CFG["data_dir"])
     print_inventory(records)
-
-    # ── 2. Synchronize ────────────────────────────────────────────
-    # print("\n[2/4] Applying 6-step synchronization …")
-    # unified = synchronize_all(records)
     
     # ── 2. Compile Data ───────────────────────────────────────────
     print("\n[2/4] Compiling data (Skipping sync for single-sensor) …")
@@ -744,14 +677,14 @@ def main():
     # ── 3. Windowing ──────────────────────────────────────────────
     feature_cols = [
         c for c in unified.columns
-        if c not in {"user_id", "activity", "timestamp_ms"}
+        if c not in {"user_id", "activity", "timestamp_ms", "session_id"}
     ]
     print(f"\n[3/4] Sliding-window segmentation …")
     print(f"      window={CFG['window_size']}  step={CFG['step_size']}  "
           f"overlap={(1 - CFG['step_size'] / CFG['window_size']) * 100:.0f}%")
     print(f"      Feature columns ({len(feature_cols)}): {feature_cols}")
 
-    X, y = create_windows(
+    X, y, groups = create_windows(
         unified, feature_cols,
         window_size=CFG["window_size"],
         step_size=CFG["step_size"],
@@ -770,8 +703,8 @@ def main():
         )
 
     # ── 4. Train ──────────────────────────────────────────────────
-    print(f"\n[4/4] Training  (stratified {CFG['n_folds']}-fold CV) …")
-    fold_accs = train_kfold(X, y, CFG)
+    print(f"\n[4/4] Training  (stratified group {CFG['n_folds']}-fold CV) …")
+    fold_accs = train_kfold(X, y, groups, CFG)
 
     print(f"\n{'═'*60}")
     print(f"  Pipeline complete.  Mean CV accuracy: {np.mean(fold_accs):.4f}")
