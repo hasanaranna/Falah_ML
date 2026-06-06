@@ -1,0 +1,8 @@
+# CNN-LSTM Praying Activity Classifier — Dependencies
+# Install: pip install -r requirements.txt
+# Tested on Python 3.9 – 3.11
+
+tensorflow>=2.12,<3.0        # Keras bundled; GPU support if CUDA available
+scikit-learn>=1.3
+pandas>=2.0
+numpy>=1.24
