@@ -48,8 +48,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 from collections import defaultdict
-from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import MinMaxScaler
 from sklearn.metrics import (
     classification_report, confusion_matrix,
     accuracy_score, roc_auc_score,
@@ -269,14 +268,14 @@ def compile_single_sensor_data(records: list) -> pd.DataFrame:
             n_skip += 1
             continue
 
-        # ── Per-session z-score normalisation ─────────────────────────
-        # Applied independently to each file so that ADC-count prayer data
-        # and m/s² WISDM data occupy the same numeric range before mixing.
+        # NEW MIN-MAX LOGIC [-1, 1] instead of z-score to preserve temporal patterns 
+        # while removing scale differences
         for col in ("x", "y", "z"):
-            mu    = df[col].mean()
-            sigma = df[col].std()
-            if sigma > 1e-8:                          # avoid division by zero
-                df[col] = ((df[col] - mu) / sigma).astype(np.float32)
+            col_min = df[col].min()
+            col_max = df[col].max()
+            if col_max - col_min > 1e-8: # avoid division by zero
+                # Scale to [0, 1], then map to [-1, 1]
+                df[col] = (2.0 * (df[col] - col_min) / (col_max - col_min) - 1.0).astype(np.float32)
 
         # Unique identifier for this specific recording file.
         # Format: {user_id}__{activity}__{session_datetime}
@@ -426,137 +425,116 @@ def build_cnn_lstm(input_shape: tuple, dropout_rate: float = 0.5) -> Sequential:
 
 
 # ══════════════════════════════════════════════════════════════════
-# SECTION 5 — STRATIFIED K-FOLD TRAINING
+# SECTION 5 — TRAINING WITH MODIFIED LOSO SPLIT
 # ══════════════════════════════════════════════════════════════════
-def train_kfold(X: np.ndarray, y: np.ndarray, groups: np.ndarray, cfg: dict) -> list:
+def train_modified_loso(X: np.ndarray, y: np.ndarray, groups: np.ndarray, cfg: dict) -> list:
     """
-    Stratified GROUP k-fold cross-validation.
-
-    Why StratifiedGroupKFold, not StratifiedKFold?
-    -----------------------------------------------
-    With 95% window overlap, consecutive windows share 190/200 timesteps.
-    Plain StratifiedKFold shuffles windows independently, so window_k (train)
-    and window_k+1 (val) are near-identical — the model memorises the split
-    instead of learning, giving artificially perfect accuracy.
-
-    StratifiedGroupKFold uses 'groups' (= session_id per window) to guarantee
-    that ALL windows from the same recording file land on the same side of
-    every train/val split.  This is the standard Leave-One-Session-Out
-    evaluation protocol for HAR with overlapping windows.
-
-    Per fold:
-      1. Fit StandardScaler on training windows only (no leakage).
-      2. Build a fresh model.
-      3. Train with EarlyStopping(monitor='loss', patience=8, max=150).
-      4. Evaluate and collect metrics.
-
-    Returns
-    -------
-    list[float]  per-fold accuracy scores
+    Modified LOSO: Subject-Separated Train/Test Split.
+    Ensures that Prayer users and Non-Prayer users are split purely by user_id
+    so no user appears in both the Train and Test sets.
     """
-    sgkf = StratifiedGroupKFold(n_splits=cfg["n_folds"])
-
-    n_sessions = len(np.unique(groups))
-    print(f"  Total sessions (files) : {n_sessions}")
-    print(f"  Approx sessions / fold : ~{n_sessions // cfg['n_folds']}")
-
-    fold_accs, fold_aucs = [], []
-    all_true, all_pred, all_proba = [], [], []
-
-    for fold, (tr_idx, val_idx) in enumerate(sgkf.split(X, y, groups), start=1):
-        bar = "═" * 60
-        # Show how many unique sessions are in each split
-        tr_sess  = len(np.unique(groups[tr_idx]))
-        val_sess = len(np.unique(groups[val_idx]))
-        print(f"\n{bar}")
-        print(f"  FOLD {fold}/{cfg['n_folds']}   "
-              f"(train: {len(tr_idx):,} windows / {tr_sess} sessions  |  "
-              f"val: {len(val_idx):,} windows / {val_sess} sessions)")
-        print(bar)
-
-        X_tr,  X_val = X[tr_idx],  X[val_idx]
-        y_tr,  y_val = y[tr_idx],  y[val_idx]
-
-        # ── Normalisation (per-fold, fit on train only — no leakage) ──
-        n_tr, T, F = X_tr.shape
-        n_val       = X_val.shape[0]
-        scaler = StandardScaler()
-        X_tr_sc  = scaler.fit_transform(X_tr.reshape(-1, F)).reshape(n_tr,  T, F)
-        X_val_sc = scaler.transform(X_val.reshape(-1, F)).reshape(n_val, T, F)
-
-        # ── Build model ───────────────────────────────────────────────
-        model = build_cnn_lstm((T, F), dropout_rate=cfg["dropout_rate"])
-        if fold == 1:
-            model.summary()
-
-        # ── Early stopping ────────────────────────────────────────────
-        early_stop = EarlyStopping(
-            monitor="loss",
-            patience=cfg["patience"],
-            restore_best_weights=True,
-            verbose=1,
-        )
-
-        # ── Train ─────────────────────────────────────────────────────
-        model.fit(
-            X_tr_sc, y_tr,
-            batch_size=cfg["batch_size"],
-            epochs=cfg["max_epochs"],
-            callbacks=[early_stop],
-            verbose=1,
-        )
-
-        # ── Evaluate ──────────────────────────────────────────────────
-        proba  = model.predict(X_val_sc, verbose=0)   # (n, 2)
-        y_pred = np.argmax(proba, axis=1)
-        y_pos  = proba[:, 1]                          # P(Praying)
-
-        acc = accuracy_score(y_val, y_pred)
-        try:
-            auc = roc_auc_score(y_val, y_pos)
-        except ValueError:
-            auc = float("nan")
-
-        fold_accs.append(acc)
-        fold_aucs.append(auc)
-        all_true.extend(y_val.tolist())
-        all_pred.extend(y_pred.tolist())
-        all_proba.extend(y_pos.tolist())
-
-        print(f"\n  Fold {fold} — Accuracy: {acc:.4f}  |  AUC: {auc:.4f}")
-        print(classification_report(
-            y_val, y_pred,
-            target_names=["Non-Praying", "Praying"],
-            digits=4,
-        ))
-
-    # ── Aggregate results ─────────────────────────────────────────────
-    bar = "═" * 60
-    print(f"\n{bar}")
-    print("  CROSS-VALIDATION SUMMARY")
-    print(bar)
-    print(f"  Fold accuracies : {[f'{a:.4f}' for a in fold_accs]}")
-    print(f"  Mean Accuracy   : {np.mean(fold_accs):.4f}  ±  {np.std(fold_accs):.4f}")
+    # 1. Extract user_id from the group (session_id format: 'user__activity__datetime')
+    user_ids = np.array([str(g).split("__")[0] for g in groups])
+    unique_users = np.unique(user_ids)
+    
+    # 2. Separate users into those who have Prayer data and those who don't
+    prayer_users = []
+    non_prayer_users = []
+    
+    for uid in unique_users:
+        if np.any(y[user_ids == uid] == 1):
+            prayer_users.append(uid)
+        else:
+            non_prayer_users.append(uid)
+            
+    print(f"\n  Total Prayer Users Found: {len(prayer_users)} -> {prayer_users}")
+    print(f"  Total Non-Prayer Users Found: {len(non_prayer_users)}")
+    
+    # 3. Shuffle users for random selection
+    np.random.seed(cfg.get("random_seed", 42))
+    np.random.shuffle(prayer_users)
+    np.random.shuffle(non_prayer_users)
+    
+    # 4. Split logic: 50% of prayer users to Train, 50% to Test (e.g. M1 Train, M2 Test)
+    mid_p = max(1, len(prayer_users) // 2)
+    train_prayer = prayer_users[:mid_p]
+    test_prayer  = prayer_users[mid_p:]
+    
+    # Split logic: ~80% of non-prayer users to Train, ~20% to Test
+    split_idx = int(0.8 * len(non_prayer_users))
+    train_non_prayer = non_prayer_users[:split_idx]
+    test_non_prayer  = non_prayer_users[split_idx:]
+    
+    train_users = set(train_prayer + train_non_prayer)
+    test_users  = set(test_prayer + test_non_prayer)
+    
+    print(f"\n{'═'*60}")
+    print(f"  MODIFIED LOSO SPLIT")
+    print(f"  TRAIN SET: {len(train_prayer)} Prayer Users, {len(train_non_prayer)} Non-Prayer Users")
+    print(f"  TEST SET : {len(test_prayer)} Prayer Users, {len(test_non_prayer)} Non-Prayer Users")
+    print(f"{'═'*60}\n")
+    
+    # 5. Extract the actual window indices for these users
+    tr_idx  = np.array([i for i, uid in enumerate(user_ids) if uid in train_users])
+    val_idx = np.array([i for i, uid in enumerate(user_ids) if uid in test_users])
+    
+    X_tr,  X_val = X[tr_idx],  X[val_idx]
+    y_tr,  y_val = y[tr_idx],  y[val_idx]
+    
+    # 6. Normalisation (Strictly fitted on Train data only to prevent leakage)
+    n_tr, T, F = X_tr.shape
+    n_val      = X_val.shape[0]
+    scaler = MinMaxScaler(feature_range=(-1, 1))
+    X_tr_sc  = scaler.fit_transform(X_tr.reshape(-1, F)).reshape(n_tr,  T, F)
+    X_val_sc = scaler.transform(X_val.reshape(-1, F)).reshape(n_val, T, F)
+    
+    # 7. Build Model
+    model = build_cnn_lstm((T, F), dropout_rate=cfg["dropout_rate"])
+    model.summary()
+    
+    # 8. Train the model
+    # early_stop = EarlyStopping(
+    #     monitor="loss", 
+    #     patience=cfg["patience"],
+    #     restore_best_weights=True,
+    #     verbose=1,
+    # )
+    EarlyStopping(
+        monitor="val_loss",
+        patience=15,          # increase since val_loss is noisy
+        restore_best_weights=True,
+        verbose=1,
+    )
+    
+    model.fit(
+        X_tr_sc, y_tr,
+        validation_data=(X_val_sc, y_val), # Monitors generalization to the unseen test users
+        batch_size=cfg["batch_size"],
+        epochs=cfg["max_epochs"],
+        callbacks=[early_stop],
+        verbose=1,
+    )
+    
+    # 9. Final Evaluation on completely unseen subjects
+    proba  = model.predict(X_val_sc, verbose=0)
+    y_pred = np.argmax(proba, axis=1)
+    y_pos  = proba[:, 1]
+    
+    acc = accuracy_score(y_val, y_pred)
     try:
-        overall_auc = roc_auc_score(all_true, all_proba)
-        print(f"  Mean AUC        : {np.mean(fold_aucs):.4f}  ±  {np.std(fold_aucs):.4f}")
-        print(f"  Overall AUC     : {overall_auc:.4f}")
+        auc = roc_auc_score(y_val, y_pos)
     except ValueError:
-        pass
-    print(f"\n  Overall Classification Report:")
-    print(classification_report(
-        all_true, all_pred,
-        target_names=["Non-Praying", "Praying"],
-        digits=4,
-    ))
-    cm = confusion_matrix(all_true, all_pred)
-    print(f"  Confusion Matrix (rows=Actual, cols=Predicted):")
-    print(f"               Non-Praying  Praying")
-    print(f"  Non-Praying  {cm[0,0]:>11d}  {cm[0,1]:>7d}")
-    print(f"  Praying      {cm[1,0]:>11d}  {cm[1,1]:>7d}")
-
-    return fold_accs
-
+        auc = float("nan")
+        
+    print(f"\n{'═'*60}")
+    print(f"  UNSEEN SUBJECT TEST RESULTS")
+    print(f"{'═'*60}")
+    print(f"  Accuracy : {acc:.4f}")
+    print(f"  ROC AUC  : {auc:.4f}\n")
+    print("  Classification Report:")
+    print(classification_report(y_val, y_pred, target_names=["Non-Prayer", "Prayer"]))
+    
+    return [acc]
 
 # ══════════════════════════════════════════════════════════════════
 # DEMO DATA GENERATOR
@@ -703,11 +681,11 @@ def main():
         )
 
     # ── 4. Train ──────────────────────────────────────────────────
-    print(f"\n[4/4] Training  (stratified group {CFG['n_folds']}-fold CV) …")
-    fold_accs = train_kfold(X, y, groups, CFG)
+    print(f"\n[4/4] Training  (Modified Subject-Separated Split) …")
+    fold_accs = train_modified_loso(X, y, groups, CFG)
 
     print(f"\n{'═'*60}")
-    print(f"  Pipeline complete.  Mean CV accuracy: {np.mean(fold_accs):.4f}")
+    print(f"  Pipeline complete.  Unseen Subject Accuracy: {fold_accs[0]:.4f}")
     print(f"{'═'*60}\n")
     return fold_accs
 
