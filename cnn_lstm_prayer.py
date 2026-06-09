@@ -499,7 +499,7 @@ def train_modified_loso(X: np.ndarray, y: np.ndarray, groups: np.ndarray, cfg: d
     #     restore_best_weights=True,
     #     verbose=1,
     # )
-    EarlyStopping(
+    early_stop = EarlyStopping(
         monitor="val_loss",
         patience=15,          # increase since val_loss is noisy
         restore_best_weights=True,
